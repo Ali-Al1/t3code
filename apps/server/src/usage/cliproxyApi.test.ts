@@ -1,6 +1,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
@@ -58,6 +59,7 @@ function fixture(
       id_token?: { chatgpt_account_id: string; plan_type?: string; chatgpt_plan_type?: string };
     }>;
     upstream?: (request: RequestBody) => { status: number; body: unknown };
+    exchangeDelayMs?: number;
     download?: (name: string) => unknown;
     cooldownStatus?: number;
     models?: (name: string) => Response;
@@ -126,7 +128,11 @@ function fixture(
         request,
         Response.json({ status_code: upstream.status, body: encodeJson(upstream.body) }),
       );
-    }),
+    }).pipe((response) =>
+      options.exchangeDelayMs && /\/(download|api-call)$/.test(new URL(request.url).pathname)
+        ? Effect.delay(response, options.exchangeDelayMs)
+        : response,
+    ),
   );
   return {
     requests,
@@ -346,6 +352,56 @@ describe("CLIProxyAPI built-in management API", () => {
         },
       });
       expect(encodeJson(result)).not.toContain("private");
+    }),
+  );
+
+  it.effect("retains usable Meta windows independently without inventing reset details", () =>
+    Effect.gen(function* () {
+      const test = fixture({
+        accounts: [
+          { id: "session.json", auth_index: "session", provider: "meta" },
+          { id: "weekly.json", auth_index: "weekly", provider: "meta" },
+        ],
+        download: () => ({ type: "meta", dca_token: "dca:private" }),
+        upstream: ({ auth_index }) => ({
+          status: 200,
+          body: {
+            subs_tier_name: null,
+            subs_usage:
+              auth_index === "session"
+                ? { window: { used_percent: 0, resets_at: 0 } }
+                : { window: { used_percent: -1 }, weekly: { used_percent: 42 } },
+          },
+        }),
+      });
+      const result = yield* (yield* test.api).readAccounts(config);
+      expect(result.accounts.map((a) => a.usageLimits.windows)).toEqual([
+        [{ id: "session", kind: "session", label: "Session", usedPercent: 0 }],
+        [
+          {
+            id: "weekly",
+            kind: "weekly",
+            label: "Weekly",
+            usedPercent: 42,
+            windowDurationMins: 10080,
+          },
+        ],
+      ]);
+    }),
+  );
+
+  it.effect("bounds the combined Meta download and exchange to 15 seconds", () =>
+    Effect.gen(function* () {
+      const test = fixture({
+        accounts: [{ id: "meta.json", auth_index: "m", provider: "meta" }],
+        download: () => ({ type: "meta", dca_token: "dca:private" }),
+        exchangeDelayMs: 9000,
+        upstream: () => ({ status: 200, body: { subs_usage: { weekly: { used_percent: 42 } } } }),
+      });
+      const reading = yield* (yield* test.api).readAccounts(config).pipe(Effect.forkChild);
+      yield* TestClock.adjust("15 seconds");
+      const result = yield* Fiber.join(reading);
+      expect(result.accounts[0]?.usageLimits.unavailable?.message).toBe("Meta usage timed out.");
     }),
   );
 

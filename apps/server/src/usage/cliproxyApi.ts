@@ -69,6 +69,7 @@ const CodexUsage = Schema.Struct({
     }),
   ),
 });
+const HUB_CALL_TIMEOUT = "15 seconds";
 const OPTIONAL_HUB_CALL_TIMEOUT = "2 seconds";
 // The usage endpoint can report a window without a utilization, as the CLI's own schema allows.
 const ClaudeWindow = Schema.Struct({
@@ -362,20 +363,24 @@ const CODEX_HUB: HubProvider = {
 
 const GROK_CLI_VERSION = "1.0.77";
 
-const MetaWindow = {
-  used_percent: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
-  resets_at: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 253402300799 })),
-};
+const decodeMetaWindow = Schema.decodeUnknownOption(
+  Schema.Struct({
+    used_percent: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
+    resets_at: Schema.optional(Schema.Unknown),
+    window_duration_mins: Schema.optional(Schema.Unknown),
+  }),
+);
+const decodeMetaReset = Schema.decodeUnknownOption(
+  Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 253402300799 })),
+);
+const decodeMetaDuration = Schema.decodeUnknownOption(Schema.Int.check(Schema.isGreaterThan(0)));
 const decodeMetaUsage = Schema.decodeUnknownEffect(
   Schema.fromJsonString(
     Schema.Struct({
-      subs_tier_name: Schema.optional(Schema.String),
+      subs_tier_name: Schema.optional(Schema.NullOr(Schema.String)),
       subs_usage: Schema.Struct({
-        window: Schema.Struct({
-          ...MetaWindow,
-          window_duration_mins: Schema.Int.check(Schema.isGreaterThan(0)),
-        }),
-        weekly: Schema.Struct(MetaWindow),
+        window: Schema.optional(Schema.Unknown),
+        weekly: Schema.optional(Schema.Unknown),
       }),
     }),
   ),
@@ -394,33 +399,43 @@ const META_HUB: HubProvider = {
     "x-api-version": "1.0.0",
   }),
   read: Effect.fnUntraced(function* ({ account, call, checkedAt }) {
-    const usage = yield* decodeMetaUsage(yield* call("https://api.meta.ai/muse-code/key", {}));
-    const { window, weekly } = usage.subs_usage;
+    // The DCA download and exchange share one management request budget.
+    const body = yield* call("https://api.meta.ai/muse-code/key", {}).pipe(
+      Effect.timeoutOrElse({
+        duration: HUB_CALL_TIMEOUT,
+        orElse: () => Effect.fail(new UsageLimitSourceError({ detail: "Meta usage timed out." })),
+      }),
+    );
+    const usage = yield* decodeMetaUsage(body);
+    const windows: ServerProviderUsageWindow[] = [];
+    for (const id of ["session", "weekly"] as const) {
+      const raw = id === "session" ? usage.subs_usage.window : usage.subs_usage.weekly;
+      const window = decodeMetaWindow(raw);
+      if (Option.isNone(window)) continue;
+      const reset = decodeMetaReset(window.value.resets_at);
+      const duration =
+        id === "weekly"
+          ? Option.some(7 * 24 * 60)
+          : decodeMetaDuration(window.value.window_duration_mins);
+      windows.push({
+        id,
+        kind: id,
+        label: id === "session" ? "Session" : "Weekly",
+        usedPercent: clampPercent(window.value.used_percent),
+        ...(Option.isSome(reset)
+          ? { resetsAt: DateTime.formatIso(DateTime.makeUnsafe(reset.value * 1000)) }
+          : {}),
+        ...(Option.isSome(duration) ? { windowDurationMins: duration.value } : {}),
+      });
+    }
+    if (windows.length === 0) {
+      return yield* new UsageLimitSourceError({ detail: "Meta returned no usage windows." });
+    }
     const plan = usage.subs_tier_name?.trim();
     return {
       ...listedIdentity(account),
       ...(plan ? { plan } : {}),
-      usageLimits: makeUsageLimits({
-        checkedAt,
-        windows: [
-          {
-            id: "session",
-            kind: "session",
-            label: "Session",
-            usedPercent: clampPercent(window.used_percent),
-            resetsAt: DateTime.formatIso(DateTime.makeUnsafe(window.resets_at * 1000)),
-            windowDurationMins: window.window_duration_mins,
-          },
-          {
-            id: "weekly",
-            kind: "weekly",
-            label: "Weekly",
-            usedPercent: clampPercent(weekly.used_percent),
-            resetsAt: DateTime.formatIso(DateTime.makeUnsafe(weekly.resets_at * 1000)),
-            windowDurationMins: 7 * 24 * 60,
-          },
-        ],
-      }),
+      usageLimits: makeUsageLimits({ checkedAt, windows }),
     };
   }),
 };
@@ -521,7 +536,7 @@ export const makeCliproxyApi = Effect.gen(function* () {
         Effect.flatMap(HttpClientResponse.filterStatusOk),
         Effect.flatMap((response) => response.json),
         Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
-        Effect.timeout("15 seconds"),
+        Effect.timeout(HUB_CALL_TIMEOUT),
         Effect.mapError(
           (error) => new UsageLimitSourceError({ detail: describeManagementFailure(error) }),
         ),
@@ -581,7 +596,7 @@ export const makeCliproxyApi = Effect.gen(function* () {
       const header = provider.header(account);
       if (provider === META_HUB) {
         // As in the hub dashboard, Meta requires the DCA token, not the model key
-        // substituted for $TOKEN$. Never return the auth file or minted key.
+        // substituted for $TOKEN$. Never return the auth file or returned key.
         const auth = yield* decodeMetaAuth(
           yield* management(hub, `auth-files/download?name=${encodeURIComponent(account.id)}`),
         );
