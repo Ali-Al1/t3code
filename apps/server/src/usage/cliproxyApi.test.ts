@@ -58,6 +58,7 @@ function fixture(
       id_token?: { chatgpt_account_id: string; plan_type?: string; chatgpt_plan_type?: string };
     }>;
     upstream?: (request: RequestBody) => { status: number; body: unknown };
+    download?: (name: string) => unknown;
     cooldownStatus?: number;
     models?: (name: string) => Response;
   } = {},
@@ -72,6 +73,11 @@ function fixture(
           ? decodeRequest(new TextDecoder().decode(request.body.body))
           : undefined;
       requests.push({ path, ...(body ? { body } : {}) });
+      if (path.endsWith("/auth-files/download"))
+        return HttpClientResponse.fromWeb(
+          request,
+          Response.json(options.download?.(new URL(request.url).searchParams.get("name")!) ?? {}),
+        );
       if (path.endsWith("/auth-files/models"))
         return HttpClientResponse.fromWeb(
           request,
@@ -89,7 +95,9 @@ function fixture(
           Response.json({}, { status: options.cooldownStatus ?? 200 }),
         );
       expect(path).toMatch(/\/v0\/management\/api-call$/);
-      expect(body?.header?.Authorization).toBe("Bearer $TOKEN$");
+      expect(body?.header?.Authorization).toBe(
+        body?.url === "https://api.meta.ai/muse-code/key" ? "Bearer dca:private" : "Bearer $TOKEN$",
+      );
       const upstream = options.upstream?.(body!) ?? {
         status: 200,
         body: body?.url?.endsWith("/consume")
@@ -284,6 +292,85 @@ describe("CLIProxyAPI built-in management API", () => {
         ["seven_day", 50],
         ["seven_day_fable", 80],
       ]);
+    }),
+  );
+
+  it.effect("reads Meta subscription windows with the selected account's DCA credential", () =>
+    Effect.gen(function* () {
+      const test = fixture({
+        accounts: [
+          { id: "a+b.json", auth_index: "m", provider: "meta" },
+          { id: "off.json", auth_index: "off", provider: "meta", disabled: true },
+        ],
+        download: (name) => {
+          expect(name).toBe("a+b.json");
+          return { type: "meta", dca_token: "dca:private", api_key: "private-model" };
+        },
+        upstream: (request) => {
+          expect(request).toMatchObject({
+            auth_index: "m",
+            method: "POST",
+            url: "https://api.meta.ai/muse-code/key",
+            data: "{}",
+            header: { Authorization: "Bearer dca:private", "x-api-version": "1.0.0" },
+          });
+          return {
+            status: 200,
+            body: {
+              api_key: "private-response",
+              subs_tier_name: "Muse Code",
+              subs_usage: {
+                window: { used_percent: 0, window_duration_mins: 300, resets_at: 4070908800 },
+                weekly: { used_percent: 102, resets_at: 4070995200 },
+              },
+            },
+          };
+        },
+      });
+      const result = yield* (yield* test.api).readAccounts(config);
+      expect(result.unreadProviders).toEqual([]);
+      expect(result.accounts).toHaveLength(1);
+      expect(result.accounts[0]).toMatchObject({
+        driver: "muse",
+        plan: "Muse Code",
+        usageLimits: {
+          windows: [
+            {
+              id: "session",
+              usedPercent: 0,
+              windowDurationMins: 300,
+              resetsAt: "2099-01-01T00:00:00.000Z",
+            },
+            { id: "weekly", usedPercent: 100, resetsAt: "2099-01-02T00:00:00.000Z" },
+          ],
+        },
+      });
+      expect(encodeJson(result)).not.toContain("private");
+    }),
+  );
+
+  it.effect("keeps missing Meta credentials and incomplete usage unavailable and private", () =>
+    Effect.gen(function* () {
+      const test = fixture({
+        accounts: [
+          { id: "bad.json", auth_index: "bad", provider: "meta" },
+          { id: "empty.json", auth_index: "empty", provider: "meta" },
+        ],
+        download: (name) => ({
+          type: "meta",
+          dca_token: name === "bad.json" ? "private" : "dca:private",
+        }),
+        upstream: ({ auth_index }) => {
+          expect(auth_index).toBe("empty");
+          return { status: 200, body: { api_key: "private", subs_usage: {} } };
+        },
+      });
+      const result = yield* (yield* test.api).readAccounts(config);
+      expect(result.accounts.map((a) => a.usageLimits)).toMatchObject([
+        { windows: [], unavailable: { reason: "probeFailed" } },
+        { windows: [], unavailable: { reason: "probeFailed" } },
+      ]);
+      expect(encodeJson(result)).not.toContain("private");
     }),
   );
 

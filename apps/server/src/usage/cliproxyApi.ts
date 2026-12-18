@@ -362,9 +362,73 @@ const CODEX_HUB: HubProvider = {
 
 const GROK_CLI_VERSION = "1.0.77";
 
+const MetaWindow = {
+  used_percent: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
+  resets_at: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 253402300799 })),
+};
+const decodeMetaUsage = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      subs_tier_name: Schema.optional(Schema.String),
+      subs_usage: Schema.Struct({
+        window: Schema.Struct({
+          ...MetaWindow,
+          window_duration_mins: Schema.Int.check(Schema.isGreaterThan(0)),
+        }),
+        weekly: Schema.Struct(MetaWindow),
+      }),
+    }),
+  ),
+);
+const decodeMetaAuth = Schema.decodeUnknownEffect(
+  Schema.Struct({
+    type: Schema.Literal("meta"),
+    dca_token: Schema.String.check(Schema.isPattern(/^dca:\S+$/)),
+  }),
+);
+const META_HUB: HubProvider = {
+  driver: ProviderDriverKind.make("muse"),
+  header: () => ({
+    Accept: "application/json",
+    "Content-Type": "application/json",
+    "x-api-version": "1.0.0",
+  }),
+  read: Effect.fnUntraced(function* ({ account, call, checkedAt }) {
+    const usage = yield* decodeMetaUsage(yield* call("https://api.meta.ai/muse-code/key", {}));
+    const { window, weekly } = usage.subs_usage;
+    const plan = usage.subs_tier_name?.trim();
+    return {
+      ...listedIdentity(account),
+      ...(plan ? { plan } : {}),
+      usageLimits: makeUsageLimits({
+        checkedAt,
+        windows: [
+          {
+            id: "session",
+            kind: "session",
+            label: "Session",
+            usedPercent: clampPercent(window.used_percent),
+            resetsAt: DateTime.formatIso(DateTime.makeUnsafe(window.resets_at * 1000)),
+            windowDurationMins: window.window_duration_mins,
+          },
+          {
+            id: "weekly",
+            kind: "weekly",
+            label: "Weekly",
+            usedPercent: clampPercent(weekly.used_percent),
+            resetsAt: DateTime.formatIso(DateTime.makeUnsafe(weekly.resets_at * 1000)),
+            windowDurationMins: 7 * 24 * 60,
+          },
+        ],
+      }),
+    };
+  }),
+};
+
 // Keyed by the auth-files `provider`; accounts of any other provider are skipped.
 const HUB_PROVIDERS = new Map<string, HubProvider>([
   ["codex", CODEX_HUB],
+  ["meta", META_HUB],
   [
     "claude",
     {
@@ -513,7 +577,18 @@ export const makeCliproxyApi = Effect.gen(function* () {
     provider: HubProvider,
   ) {
     const checkedAt = DateTime.formatIso(yield* DateTime.now);
-    const call: HubCall = (url, data) => apiCall(hub, account, provider.header(account), url, data);
+    const call: HubCall = Effect.fn("CliproxyApi.call")(function* (url: string, data?: unknown) {
+      const header = provider.header(account);
+      if (provider === META_HUB) {
+        // As in the hub dashboard, Meta requires the DCA token, not the model key
+        // substituted for $TOKEN$. Never return the auth file or minted key.
+        const auth = yield* decodeMetaAuth(
+          yield* management(hub, `auth-files/download?name=${encodeURIComponent(account.id)}`),
+        );
+        header.Authorization = `Bearer ${auth.dca_token}`;
+      }
+      return yield* apiCall(hub, account, header, url, data);
+    });
     const reading = yield* provider.read({ account, call, checkedAt }).pipe(
       Effect.catch((error) =>
         Effect.succeed({
